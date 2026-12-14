@@ -54,6 +54,26 @@ divided by pixels per count. It is not decoration: the model reads it through
 `distance_over_radius`, `prefix_lateral / radius`, `speed_at_B / radius` and the
 edge-progress denominator, so it tells the model how precise it must be.
 
+#### Frames
+
+Native counts cross the API in the hardware frame: **X right, Y down**, which is what a
+mouse reports and what `CountTransform` already assumed on the continuous side. The
+models are trained in the canonical upward-positive frame, so `StaticPipeline` reflects
+every report, prefix, profile window and handoff on the way in and reflects the generated
+reports back on the way out. `set_y_down(false)` turns that off for a capture that is
+already canonical.
+
+`Movement`, `BTrigger` and `OnsetDetector` need no frame at all: their rules are
+distances, dot products and progress fractions, every one of them invariant under the
+reflection, so they work in whichever frame you hand them as long as it is one frame
+throughout. `tests/static_pipeline.rs` pins the whole thing — the same capture mirrored
+and run through the hardware frame returns exactly the mirror of the canonical run, byte
+for byte.
+
+The continuous side is unchanged: `CountTransform { y_down }` already reflects native
+reports in and out, while common angular counts — what `update_target` and `Advance::xy`
+speak — stay canonical, as upstream has them.
+
 #### The short-continuation floor
 
 Three rules in the frozen seam contract depend only on `|BC|`, the distance left at B,
@@ -75,11 +95,17 @@ it:
 
 ```
       BC     |BC|  policy  outcome
-   (4,4)     5.66       -  refused: |BC| is 5.66 counts, under the 8.0 the contract requires
-   (6,6)     8.49     80%  384 reports, 35 carry motion, last at 339 ms, travelling [6, 9]
- (12,12)    16.97     90%  394 reports, 56 carry motion, last at 367 ms, travelling [14, 14]
- (20,20)    28.28     90%  406 reports, 77 carry motion, last at 361 ms, travelling [21, 22]
+    (4,4)     5.66       -  refused: |BC| is 5.66 counts, under the 8.0 the contract requires
+    (6,6)     8.49     80%  393 reports, 41 carry motion to 350 ms, travelling [12, 6], 6.0 off
+   (6,-6)     8.49     80%  384 reports, 35 carry motion to 339 ms, travelling [6, -9], 3.0 off
+  (20,20)    28.28     90%  418 reports, 81 carry motion to 361 ms, travelling [34, 27], 15.7 off
+ (20,-20)    28.28     90%  406 reports, 77 carry motion to 361 ms, travelling [21, -22], 2.2 off
 ```
+
+The two diagonals differ because that sweep's prefix is a synthetic constant-velocity
+crawl, far outside what the model saw in training. On the recorded captures they do not:
+the three fixture events land 17, 24 and 11 counts from a 90, 58 and 74 count target, and
+mirroring each one gives 21, 24 and 8.
 
 #### Duration is the finishing style, not the distance
 
@@ -146,7 +172,7 @@ independently trained cells, 7 and 23.
 #### From a live 1 kHz capture
 
 `examples/static_live.rs` is the whole loop against a simulated capture, and it ends on
-the same numbers as `static_quickstart` — B at 168 ms, 341 reports, `[53, 92]` counts —
+the same numbers as `static_quickstart` — B at 168 ms, 341 reports, `[53, -92]` counts —
 which is the check that the live path and the offline path agree.
 
 | Phase | Work | Cost | When |
@@ -158,9 +184,11 @@ which is the check that the live path and the offline path agree.
 
 Four things decide whether this works:
 
-**Feed it native counts, not pixels.** Everything in the crate is in the device's own
-counts with X right and **Y up**. A capture that reports Y down has to be negated, and
-one that reports pixels has to be divided by the pixels per count, radius included.
+**Feed it native counts, not pixels.** The API speaks the device's own counts in the
+hardware frame, X right and **Y down**, the same convention `CountTransform` already uses
+on the continuous side. A capture in pixels has to be divided by the pixels per count,
+radius included. `StaticPipeline::set_y_down(false)` switches the whole pipeline to the
+canonical upward-positive frame if that is what your capture produces.
 
 **Close the bins yourself.** A 1 kHz device does not deliver exactly one report per
 millisecond. Accumulate by timestamp into 1 ms bins and emit `[0, 0]` for a bin that
@@ -178,6 +206,85 @@ Arming at the firing bin instead hands the trigger a movement that begins in the
 precedes, and it depends only on the device and the hand — not on the target. One
 profile serves any number of events, so build it from a rolling 256-bin window during a
 quiet moment and refresh it between movements.
+
+### Choosing the continuous head
+
+The Continuous Planner proposes sixteen heads too, but unlike the Static Planner's
+uniform draw these are *scored*: a choice network produces a distribution over them and
+the planner samples it. All sixteen geometries are decoded on every motor evaluation
+anyway, so inspecting them costs nothing:
+
+```rust
+struct Deliberate;
+
+impl HeadChooser for Deliberate {
+    fn motor(&mut self, candidates: &MotorCandidates<'_>) -> usize {
+        candidates.most_likely()          // or weigh candidates.displacement(head)
+    }
+}
+
+runtime.set_head_chooser(Deliberate);
+```
+
+`HeadChooser` has two hooks, both defaulting to the drawn head: `motor` picks the
+movement shape, `brake` picks the stopping shape and sees each head's `durations`, the
+continuous counterpart of the static `duration_ms`. `PinnedHeads::motor(k)` is the
+ready-made chooser that holds one decision fixed.
+
+The draw happens whether or not a chooser overrides it, which is the point: the random
+words it consumes keep every later decision in the stream aligned with the reference, so
+an override changes the movement without desynchronising the planner. A chooser that
+returns `candidates.sampled` reproduces the untouched stream bit for bit, and
+`tests/continuous_stream.rs` asserts exactly that.
+
+### Driving it in real time
+
+`advance(t)` is a *sample clock*, not a wall clock. It commits every 1 ms sample up to
+`t`, returns the ones it just completed, and leaves pacing entirely to the caller. Two
+properties follow from that, and `examples/continuous_live.rs` is the loop they imply.
+
+**Run ahead of the output clock.** Most ticks cost about 22 µs, but the three or four
+that re-run the motor network cost about 0.9 ms, which is almost the whole millisecond
+they are due in. Advancing a few milliseconds past the report that is due now puts that
+spike into a queue instead of into a missed report:
+
+```rust
+let wanted = tick * 1_000 + 8_000;          // eight milliseconds of slack
+if wanted > sample_us {
+    queued.extend(stream.advance(wanted)?.reports);
+    sample_us = wanted;
+}
+let report = queued.pop_front().unwrap_or([0, 0]);
+```
+
+**Lookahead is paid for in freshness.** `update_target` refuses a timestamp preceding
+committed movement, so a target observed while the planner is 8 ms ahead can only be
+stamped at the sample clock, and the planner reacts to it 8 ms late. Buy only the slack
+the loop needs.
+
+**The target is an absolute point in common angular counts.** An application has a gap in
+native counts instead, so convert with `CountTransform::common_per_native` and add it to
+`current_xy`, which is what `target - position` is read against. Use `current_xy`, not
+`rendered_xy`: the planner plans in its own frame, and the renderer's quantisation leaves
+the two about a third of a count apart.
+
+#### What a correction actually costs
+
+A 50 count gap under the bundled sensitivity is 161 common counts, about 3.2 degrees, and
+the planner answers it the way a hand does. Over 64 seeds it waits **4 to 389 ms before
+moving at all**, covers 90 percent of the distance between 99 and 472 ms, and lands inside
+five counts between 107 and 562 ms, with five of the 64 still adjusting at 600 ms.
+
+That pause is a learned decision taken before any head exists, so pinning a head moves the
+settle and not the start: across all sixteen motor heads the first report still leaves at
+69 ms for seed 7 and at 229 ms for seed 2026, while the time to land inside five counts
+swings from 127 ms to 483 ms. **Under 100 ms is outside what this planner does**, and no
+knob changes that — reproducing the delay is the product.
+
+A sub-100 ms finish is a Static Planner request. That model never represents reaction
+because it takes over a hand that is already moving, its sixteen heads span 39 to 393 ms
+on one handoff, and `plan_movement_all` prices all sixteen at once so a budget can pick
+among them; see [Drawing every head at once](#drawing-every-head-at-once).
 
 ## Models
 
@@ -203,7 +310,7 @@ the anchors, which is useful when upstream publishes a new release.
 
 ## Examples
 
-Five runnable examples mirror the ones in the Python project. The recorded inputs they
+The runnable examples mirror the ones in the Python project. The recorded inputs they
 read are bundled under `examples/data/`, so only the release models are needed.
 
 ```bash
@@ -215,6 +322,8 @@ cargo run --release --example static_streaming  # the same finish, one report pe
 cargo run --release --example static_simple     # A, target, radius, reports -> continuation
 cargo run --release --example static_choose     # plan all sixteen heads, render one
 cargo run --release --example static_live       # the full 1 kHz loop: bin, detect, plan, emit
+cargo run --release --example continuous_choose # inspect and override the continuous heads
+cargo run --release --example continuous_live   # the 1 kHz loop: lookahead, retarget, emit
 cargo run --release --example continuous_to_point # type a target, watch it acquire
 cargo run --release --example static_to_point     # the same, with the wrong planner
 ```
